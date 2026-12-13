@@ -51,6 +51,8 @@ export interface StudentRuntime {
   manual: Manual | null;
   /** iOS says the phone is inside the room's beacon region (no continuous readings expected) */
   regionInside: boolean;
+  /** last time a measured reading was rejected by the proximity gate (in memory only) */
+  lastTooFarAt: number | null;
   dirty: boolean;
 }
 
@@ -91,7 +93,7 @@ export interface Evidence {
 
 export type IngestResult =
   | { ok: true; sessionId: string; state: State }
-  | { ok: false; reason: 'no_active_session' | 'not_enrolled' };
+  | { ok: false; reason: 'no_active_session' | 'not_enrolled' | 'too_far' };
 
 /**
  * The attendance brain. All hot-path work (ingest, tick) is synchronous on in-memory state;
@@ -284,6 +286,7 @@ export class Engine {
       maxRssi: -127,
       manual: null,
       regionInside: false,
+      lastTooFarAt: null,
       dirty: false,
     };
   }
@@ -319,6 +322,24 @@ export class Engine {
       this.onChange(rt.id);
       return { ok: true, sessionId: rt.id, state: s.state };
     }
+    // Proximity gate: only a phone measured close to a scanner counts. A region-enter event has no signal
+    // strength, so it cannot prove closeness. A live iPhone reading that is too weak also ends the sticky
+    // "inside the room" flag, so the normal away timer applies until the phone comes close again.
+    // Two thresholds: checking in (or coming back after away) needs minRssi; once detected or present,
+    // the looser stayRssi absorbs normal signal wobble so the student does not flip away and back.
+    const strict = rt.config.minRssi;
+    const settled = s.state === 'present' || s.state === 'detected';
+    const floor = strict == null ? null : settled ? Math.min(strict, rt.config.stayRssi ?? strict) : strict;
+    if (floor != null && (ev.kind === 'region_enter' || ev.rssi < floor)) {
+      // a measured reading proves the phone is in range but too far; a region event says nothing about distance
+      if (ev.kind !== 'region_enter') s.lastTooFarAt = ev.at;
+      if (ev.source === 'IOS_BEACON' && ev.kind !== 'region_enter' && s.regionInside) {
+        s.regionInside = false;
+        s.dirty = true;
+      }
+      return { ok: false, reason: 'too_far' };
+    }
+
     // Any evidence from the phone itself (region enter or a live reading) means the phone is in the room.
     // The flag makes silence tolerable: if the app is killed, the student stays present until iOS reports
     // the exit, the app reports it, or the class-long safety timer expires.
@@ -575,6 +596,14 @@ export class Engine {
       .insertOne({ sessionId: rt.id, userId, type, at: now(), seq: this.store.nextSeq(), data: data ?? {} })
       .catch(this.log);
   }
+}
+
+/**
+ * True while the phone is heard but only from too far away to count: the latest evidence was a rejected
+ * reading, and it is recent. Lets the app say "move closer" instead of "waiting to be detected".
+ */
+export function isTooFar(s: StudentRuntime, t: number): boolean {
+  return s.lastTooFarAt != null && s.lastTooFarAt > (s.lastSeen ?? 0) && t - s.lastTooFarAt <= 15;
 }
 
 export function effectiveState(s: StudentRuntime): State | 'excused' | 'absent' {

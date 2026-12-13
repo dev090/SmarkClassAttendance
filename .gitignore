@@ -18,8 +18,11 @@ mobile/.packages
 mobile/ios/Pods/
 mobile/android/.gradle/
 mobile/android/local.properties
-
+q
 # secrets
 *.env
 !*.env.example
 atlas-credentials.env
+
+# personal Claude Code settings
+.claude/settings.local.json

@@ -3,5 +3,5 @@
 /// Until the backend has a fixed public address, this is the current Cloudflare tunnel URL.
 const String kDefaultServerUrl = String.fromEnvironment(
   'SMARTCLASS_SERVER',
-  defaultValue: 'https://issued-deposit-virgin-functionality.trycloudflare.com',
+  defaultValue: 'https://fluid-stereo-verbal-festivals.trycloudflare.com',
 );

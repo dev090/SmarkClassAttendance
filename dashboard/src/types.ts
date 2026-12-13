@@ -10,6 +10,10 @@ export interface AttendanceConfig {
   lateThresholdSeconds: number;
   veryLateThresholdSeconds: number;
   occupancySampleSeconds: number;
+  /** proximity gate in dBm; null = any distance */
+  minRssi?: number | null;
+  /** looser gate once a student is counted */
+  stayRssi?: number | null;
 }
 
 export interface SessionInfo {

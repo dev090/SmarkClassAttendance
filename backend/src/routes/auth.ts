@@ -1,8 +1,8 @@
 import type { FastifyInstance } from 'fastify';
 import { requireUser, signToken, verifyPassword } from '../auth.ts';
-import { now } from '../config.ts';
+import { now, reportEverySeconds } from '../config.ts';
 import { coursesForUser, type Ctx } from '../context.ts';
-import { effectiveState } from '../engine.ts';
+import { effectiveState, isTooFar } from '../engine.ts';
 import { newSecret } from '../store.ts';
 
 export async function authRoutes(app: FastifyInstance, ctx: Ctx): Promise<void> {
@@ -68,11 +68,18 @@ export async function authRoutes(app: FastifyInstance, ctx: Ctx): Promise<void> 
         attendance: {
           state: s.state,
           effectiveState: effectiveState(s),
+          tooFar: isTooFar(s, now()),
           arrivalAt: s.arrivalAt,
           lastSeen: s.lastSeen,
           presentSeconds: Math.round(s.presentSeconds),
           late: s.late,
           confidence: s.confidence,
+        },
+        // battery: lets the phone report rarely while nothing is changing (see reportEverySeconds)
+        pacing: {
+          reportEverySec: reportEverySeconds(rt.config),
+          minRssi: rt.config.minRssi,
+          stayRssi: rt.config.stayRssi,
         },
         serverTime: now(),
       };

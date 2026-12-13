@@ -12,7 +12,7 @@ const proximityRssi: Record<string, number> = { immediate: -50, near: -65, far: 
  *  - event "enter" / "exit": iOS region monitoring woke the app in the background (major only)
  */
 export async function presenceRoutes(app: FastifyInstance, ctx: Ctx): Promise<void> {
-  app.post<{ Body: { major?: number; minor?: number; proximity?: string; rssi?: number; scannerId?: string; event?: string } }>(
+  app.post<{ Body: { major?: number; minor?: number; proximity?: string; rssi?: number; scannerId?: string; event?: string; note?: string } }>(
     '/presence/ios',
     { preHandler: requireUser(ctx.lookupUser, ['student']) },
     async (req, reply) => {
@@ -60,7 +60,9 @@ export async function presenceRoutes(app: FastifyInstance, ctx: Ctx): Promise<vo
         source: 'IOS_BEACON',
         kind,
       });
-      req.log.info({ uid: req.user!.id, kind, major: b.major, minor: b.minor, rssi, result: r }, 'ios presence');
+      // note: the app's own diagnostics (e.g. its status-polling state), for debugging phones remotely
+      const note = typeof b.note === 'string' ? b.note.slice(0, 160) : undefined;
+      req.log.info({ uid: req.user!.id, kind, major: b.major, minor: b.minor, rssi, result: r, note }, 'ios presence');
       return r.ok ? { ok: true, sessionId: r.sessionId, state: r.state, kind } : { ok: false, reason: r.reason, kind };
     },
   );

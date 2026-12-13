@@ -14,7 +14,37 @@ export interface AttendanceConfig {
    * phone is inside the room, silence is tolerated for this long before the student is marked away.
    */
   regionStaleSeconds: number;
+  /**
+   * Proximity gate (dBm). A reading only counts when the phone is at least this close to a scanner:
+   * -60 is roughly 1 m from an ESP32 at full power, -55 about half a metre, -70 a few metres.
+   * iOS region-enter events carry no signal strength, so with a gate set they no longer count on their own.
+   * null turns the gate off (any reading the scanner hears counts).
+   */
+  minRssi: number | null;
+  /**
+   * Looser gate (dBm) for a student who is already detected or present, so normal signal wobble
+   * (hand position, body blocking) does not flip them away and back. Checking in and returning after
+   * being marked away still need [minRssi]. null means the same value as minRssi.
+   */
+  stayRssi: number | null;
 }
+
+/** MIN_RSSI in .env: a negative dBm value, or "off" to accept any distance. Defaults to -60 (≈1 m). */
+function minRssiFromEnv(): number | null {
+  const raw = (process.env.MIN_RSSI ?? '').trim().toLowerCase();
+  if (raw === 'off' || raw === 'none') return null;
+  const n = Number(raw);
+  return raw !== '' && Number.isFinite(n) && n < 0 ? n : -60;
+}
+const MIN_RSSI = minRssiFromEnv();
+
+/** STAY_RSSI in .env: a negative dBm value at or below MIN_RSSI. Defaults to -75 (a few metres). */
+function stayRssiFromEnv(): number | null {
+  const n = Number((process.env.STAY_RSSI ?? '').trim());
+  const v = (process.env.STAY_RSSI ?? '').trim() !== '' && Number.isFinite(n) && n < 0 ? n : -75;
+  return MIN_RSSI == null ? null : Math.min(v, MIN_RSSI);
+}
+const STAY_RSSI = stayRssiFromEnv();
 
 export const REAL_CONFIG: AttendanceConfig = {
   presentConfirmationSeconds: 60,
@@ -25,6 +55,8 @@ export const REAL_CONFIG: AttendanceConfig = {
   veryLateThresholdSeconds: 1200,
   occupancySampleSeconds: 30,
   regionStaleSeconds: 5400, // a closed iPhone stays present until iOS reports the exit or the class ends
+  minRssi: MIN_RSSI,
+  stayRssi: STAY_RSSI,
 };
 
 export const DEMO_CONFIG: AttendanceConfig = {
@@ -36,7 +68,18 @@ export const DEMO_CONFIG: AttendanceConfig = {
   veryLateThresholdSeconds: 180,
   occupancySampleSeconds: 5,
   regionStaleSeconds: 3600,
+  minRssi: MIN_RSSI,
+  stayRssi: STAY_RSSI,
 };
+
+/**
+ * How often a phone that is already present should send a reading: three chances inside the away grace,
+ * so one missed or weak reading never marks a student away. 4 s in demo mode, 60 s in a real class.
+ * Phones that are checking in or returning still report every few seconds.
+ */
+export function reportEverySeconds(c: AttendanceConfig): number {
+  return Math.max(3, Math.min(60, Math.floor(c.awayGraceSeconds / 3)));
+}
 
 export const config = {
   port: Number(process.env.PORT ?? 4000),

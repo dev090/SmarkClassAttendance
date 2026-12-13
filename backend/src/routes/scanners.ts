@@ -42,6 +42,7 @@ export async function scannerRoutes(app: FastifyInstance, ctx: Ctx): Promise<voi
       let accepted = 0;
       let unknown = 0;
       let notEnrolled = 0;
+      let tooFar = 0;
       const seenUsers = new Set<string>();
       for (const d of list) {
         if (typeof d.token !== 'string' || typeof d.rssi !== 'number') continue;
@@ -67,11 +68,12 @@ export async function scannerRoutes(app: FastifyInstance, ctx: Ctx): Promise<voi
           accepted++;
           seenUsers.add(resolved.userId);
         } else if (r.reason === 'not_enrolled') notEnrolled++;
+        else if (r.reason === 'too_far') tooFar++;
       }
       // a detection batch also counts as a sign of life
       void store.scanners.updateOne({ _id: scanner._id }, { $set: { lastHeartbeat: t }, $setOnInsert: {} }).catch(() => {});
       const active = engine.activeForRoom(scanner.roomId);
-      return { accepted, unknown, notEnrolled, users: seenUsers.size, active: !!active, sessionId: active?.id ?? null, now: t };
+      return { accepted, unknown, notEnrolled, tooFar, users: seenUsers.size, active: !!active, sessionId: active?.id ?? null, now: t };
     },
   );
 

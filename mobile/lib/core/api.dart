@@ -29,12 +29,19 @@ class ClassStatus {
   final String? roomId;
   final int? startedAt;
   final String? state; // unknown|detected|present|away|left
+  /// [state] with the professor's manual override applied: may also be absent or excused
+  final String? effectiveState;
+  /// the phone is heard, but its latest readings were too weak to count (too far from the scanner)
+  final bool tooFar;
   final int? arrivalAt;
   final int? lastSeen;
   final int presentSeconds;
   final bool late;
   final int serverTime;
-  ClassStatus({this.courseCode, this.courseName, this.roomId, this.startedAt, this.state, this.arrivalAt, this.lastSeen, this.presentSeconds = 0, this.late = false, required this.serverTime});
+  /// battery pacing from the server: how often a present phone must report, and the check-in gate (dBm)
+  final int? reportEverySec;
+  final int? minRssi;
+  ClassStatus({this.reportEverySec, this.minRssi, this.courseCode, this.courseName, this.roomId, this.startedAt, this.state, this.effectiveState, this.arrivalAt, this.lastSeen, this.presentSeconds = 0, this.late = false, this.tooFar = false, required this.serverTime});
   bool get hasClass => courseCode != null;
 }
 
@@ -84,16 +91,21 @@ class SmartClassApi {
     final j = await _json(r);
     final s = j['activeSession'] as Map<String, dynamic>?;
     final a = j['attendance'] as Map<String, dynamic>?;
+    final pacing = j['pacing'] as Map<String, dynamic>?;
     return ClassStatus(
+      reportEverySec: (pacing?['reportEverySec'] as num?)?.toInt(),
+      minRssi: (pacing?['minRssi'] as num?)?.toInt(),
       courseCode: s?['courseCode'] as String?,
       courseName: s?['courseName'] as String?,
       roomId: s?['roomId'] as String?,
       startedAt: (s?['startedAt'] as num?)?.toInt(),
       state: a?['state'] as String?,
+      effectiveState: a?['effectiveState'] as String?,
       arrivalAt: (a?['arrivalAt'] as num?)?.toInt(),
       lastSeen: (a?['lastSeen'] as num?)?.toInt(),
       presentSeconds: (a?['presentSeconds'] as num?)?.toInt() ?? 0,
       late: a?['late'] == true,
+      tooFar: a?['tooFar'] == true,
       serverTime: (j['serverTime'] as num).toInt(),
     );
   }

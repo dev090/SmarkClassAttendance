@@ -15,7 +15,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// re-checking (state streams + a 4 s retry) and only start ranging once location + Bluetooth are OK.
 class BeaconPresence extends ChangeNotifier {
   static const String uuid = '5C0A7A1D-5C1A-4C1A-B1E5-000000000001';
+  /// while checking in or returning: report every few seconds so the student is marked present quickly
   static const Duration postEvery = Duration(seconds: 3);
+  /// heard but too far to count: only often enough to keep the "move closer" hint up
+  static const Duration _farPostEvery = Duration(seconds: 10);
 
   final String baseUrl;
   final String token;
@@ -60,6 +63,26 @@ class BeaconPresence extends ChangeNotifier {
   int restarts = 0;
   static const Duration _pluginTimeout = Duration(seconds: 3);
   static const Duration _stallAfter = Duration(seconds: 15);
+  /// iOS can keep saying "inside the room" long after the beacon went silent, which would keep the app
+  /// awake (and ranging) indefinitely. After this much silence we ask iOS for the region state again.
+  static const Duration _regionRecheckAfter = Duration(minutes: 3);
+  DateTime? _lastRegionCheck;
+
+  /// Battery pacing, set by the app from the server's status. While present the phone only needs to report
+  /// every [heartbeat] (60 s in a real class); it then sends the strongest reading heard in that window.
+  Duration heartbeat = postEvery;
+  int? minRssi;
+  /// the server's latest word on this student: present|detected|away|left|unknown
+  String? attendance;
+  final Map<String, Beacon> _bestSincePost = {};
+  /// the app's diagnostics, attached to readings so they show up in the backend log
+  String Function()? note;
+  /// false when the server says there is no class: readings would only be rejected, so don't send them
+  bool reportToServer = true;
+  /// Ranging wanted by the power plan. Off = only iOS region monitoring (nearly free) keeps watching.
+  bool wantRanging = true;
+  /// true once iOS has said whether the phone is inside or outside the student's classroom regions
+  bool regionKnown = false;
 
   /// user wants detection on
   bool running = false;
@@ -113,9 +136,20 @@ class BeaconPresence extends ChangeNotifier {
       btState = s;
       unawaited(_maybeRange());
     });
+    _ensureRetry();
+    await _maybeRange();
+  }
+
+  void _ensureRetry() {
     _retry ??= Timer.periodic(const Duration(seconds: 4), (_) {
       if (!running) return;
-      if (!ranging) {
+      if (!wantRanging && _monitoring != null) {
+        // paused to save battery and region monitoring is up: nothing to check until ranging resumes
+        _retry?.cancel();
+        _retry = null;
+        return;
+      }
+      if (_monitoring == null || (wantRanging && !ranging)) {
         unawaited(_maybeRange());
         return;
       }
@@ -128,8 +162,26 @@ class BeaconPresence extends ChangeNotifier {
       if (last != null && DateTime.now().difference(last) > _stallAfter) {
         debugPrint('[beacon] no ranging callbacks for ${_stallAfter.inSeconds}s — restarting');
         unawaited(_restartRanging());
+        return;
+      }
+      final now = DateTime.now();
+      final silentSince = lastSeen ?? _rangingStartedAt;
+      if (insideRooms.isNotEmpty &&
+          lastBeacons.isEmpty &&
+          silentSince != null &&
+          now.difference(silentSince) > _regionRecheckAfter &&
+          (_lastRegionCheck == null || now.difference(_lastRegionCheck!) > _regionRecheckAfter)) {
+        _lastRegionCheck = now;
+        unawaited(_recheckRegions());
       }
     });
+  }
+
+  /// Restarting region monitoring makes iOS report the current inside/outside state for every room.
+  Future<void> _recheckRegions() async {
+    debugPrint('[beacon] silent while iOS says inside ${insideRooms.join('/')} — rechecking regions');
+    await _monitoring?.cancel();
+    _monitoring = null;
     await _maybeRange();
   }
 
@@ -193,8 +245,31 @@ class BeaconPresence extends ChangeNotifier {
       authStatus == AuthorizationStatus.always ||
       authStatus == AuthorizationStatus.whenInUse;
 
+  /// Switches continuous ranging on or off (region monitoring always stays on while running).
+  Future<void> setRanging(bool on) async {
+    if (on == wantRanging) return;
+    wantRanging = on;
+    if (on) {
+      _lastPost = null; // report the first reading right away
+      if (running) _ensureRetry();
+      await _maybeRange();
+      return;
+    }
+    await _ranging?.cancel();
+    _ranging = null;
+    ranging = false;
+    // nothing was heard while paused: don't let the watchdogs mistake that for walking out
+    lastBeacons = const [];
+    lastSeen = null;
+    _emptyScans = 0;
+    _lostReported = false;
+    _bestSincePost.clear();
+    notifyListeners();
+  }
+
   Future<void> _maybeRange() async {
-    if (!running || ranging || _starting) return;
+    if (!running || _starting) return;
+    if (_monitoring != null && (ranging || !wantRanging)) return;
     _starting = true;
     try {
       // The iOS plugin answers these getters via delegate callbacks that only fire when the state CHANGES,
@@ -218,9 +293,10 @@ class BeaconPresence extends ChangeNotifier {
         notifyListeners();
         return;
       }
-      _monitoring = flutterBeacon.monitoring(_monitorRegions).listen(_onMonitoring, onError: (Object e) {
+      _monitoring ??= flutterBeacon.monitoring(_monitorRegions).listen(_onMonitoring, onError: (Object e) {
         debugPrint('[beacon] monitoring error: $e');
       });
+      if (!wantRanging || _ranging != null) return;
       _ranging = flutterBeacon.ranging(_regions).listen(_onRanging, onError: (Object e) {
         lastError = e.toString();
         debugPrint('[beacon] ranging error: $e');
@@ -259,15 +335,31 @@ class BeaconPresence extends ChangeNotifier {
     final b = lastBeacons.first;
     lastMajor = b.major;
     debugPrint('[beacon] ranged ${r.beacons.length}: major=${b.major} minor=${b.minor} rssi=${b.rssi} ${_prox(b)}');
+    // keep the strongest reading per scanner since the last report: one weak moment never counts against us
+    for (final beacon in lastBeacons) {
+      final key = '${beacon.major}/${beacon.minor}';
+      final prev = _bestSincePost[key];
+      if (prev == null || _rssi(beacon) > _rssi(prev)) _bestSincePost[key] = beacon;
+    }
     final now = DateTime.now();
-    if (_lastPost == null || now.difference(_lastPost!) >= postEvery) {
+    if (reportToServer && (_lastPost == null || now.difference(_lastPost!) >= _postInterval(_rssi(b)))) {
       _lastPost = now;
       // report every scanner in range (max 4) so the backend can estimate the zone from relative RSSI
-      for (final beacon in lastBeacons.take(4)) {
+      final batch = _bestSincePost.values.toList()..sort((x, y) => _rssi(y).compareTo(_rssi(x)));
+      _bestSincePost.clear();
+      for (final beacon in batch.take(4)) {
         unawaited(_post(beacon));
       }
     }
     notifyListeners();
+  }
+
+  /// Present: the server's heartbeat. Otherwise every few seconds while close enough to count (to check in
+  /// or come back fast), and slowly while too far.
+  Duration _postInterval(int rssi) {
+    if (attendance == 'present') return heartbeat;
+    final close = minRssi == null || rssi >= minRssi!;
+    return close ? postEvery : _farPostEvery;
   }
 
   static String _prox(Beacon b) => b.proximity.toString().split('.').last;
@@ -282,6 +374,7 @@ class BeaconPresence extends ChangeNotifier {
     final exited = type == MonitoringEventType.didExitRegion ||
         (type == MonitoringEventType.didDetermineStateForRegion && r.monitoringState == MonitoringState.outside);
     debugPrint('[beacon] region ${r.region.identifier} $type state=${r.monitoringState} major=$major');
+    if (entered || exited) regionKnown = true;
     if (major == null) {
       notifyListeners();
       return;
@@ -360,12 +453,14 @@ class BeaconPresence extends ChangeNotifier {
               'minor': b.minor,
               'proximity': _prox(b),
               if (b.rssi != 0) 'rssi': b.rssi,
+              if (note != null) 'note': note!(),
             }),
           )
           .timeout(const Duration(seconds: 6));
       posts++;
       final j = jsonDecode(r.body) as Map<String, dynamic>;
       lastServerState = (j['state'] ?? j['reason'] ?? j['error'])?.toString();
+      if (j['state'] is String) attendance = j['state'] as String;
       debugPrint('[beacon] posted presence -> ${r.statusCode} $lastServerState');
       lastError = null;
     } catch (e) {
@@ -377,6 +472,8 @@ class BeaconPresence extends ChangeNotifier {
 
   String describe() {
     if (!running) return lastError ?? 'not started';
+    final rooms = insideRooms.isEmpty ? 'outside all rooms' : 'inside room ${insideRooms.join('/')}';
+    if (!wantRanging) return 'Battery saver: ranging paused, iOS watching for the classroom ($rooms)';
     if (!ranging) {
       final parts = <String>[];
       if (authStatus != null && !_authOk) parts.add('location permission: ${authStatus!.value}');
@@ -384,12 +481,11 @@ class BeaconPresence extends ChangeNotifier {
       return parts.isEmpty ? (lastError ?? 'starting…') : 'Waiting for ${parts.join(', ')}';
     }
     final age = _lastRangingEvent == null ? 'no callbacks yet' : '${DateTime.now().difference(_lastRangingEvent!).inSeconds}s since last scan';
-    final rooms = insideRooms.isEmpty ? 'outside all rooms' : 'inside room ${insideRooms.join('/')}';
     if (lastBeacons.isEmpty) return 'Listening — no beacon reading ($rooms, $age, restarts $restarts, location ${authStatus?.value ?? '?'})';
     final b = lastBeacons.first;
     final rssi = b.rssi == 0 ? '' : ' · ${b.rssi} dBm';
     final server = lastServerState == null ? '' : ' · server: $lastServerState';
-    return 'Room ${b.major} scanner ${b.minor} · ${_prox(b)}$rssi$server · $posts reports · monitoring ${_monitorRegions.length} room(s) · location ${authStatus?.value ?? '?'}';
+    return 'Room ${b.major} scanner ${b.minor} · ${_prox(b)}$rssi$server · $posts reports · every ${_postInterval(_rssi(b)).inSeconds}s · monitoring ${_monitorRegions.length} room(s) · location ${authStatus?.value ?? '?'}';
   }
 
   @override

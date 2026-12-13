@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'core/ble_broadcaster.dart';
+import 'core/native_location.dart';
 import 'core/session_store.dart';
 import 'features/home_screen.dart';
 import 'features/login_screen.dart';
@@ -23,7 +26,11 @@ class _SmartClassAppState extends State<SmartClassApp> {
   @override
   void initState() {
     super.initState();
-    SessionStore.load().then((s) => setState(() => _store = s));
+    SessionStore.load().then((s) {
+      // signed out: nothing to watch for, let iOS suspend the app (signing in turns it back on as needed)
+      if (!s.isLoggedIn) unawaited(NativeLocation.setKeepAlive(false));
+      setState(() => _store = s);
+    });
   }
 
   @override
@@ -42,6 +49,7 @@ class _SmartClassAppState extends State<SmartClassApp> {
                   ble: _ble,
                   onSignOut: () async {
                     await _ble.stop();
+                    await NativeLocation.setKeepAlive(false);
                     await store.clear();
                     setState(() {});
                   },

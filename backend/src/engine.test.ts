@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { _advanceClock, now } from './config.ts';
-import { Engine, type Evidence } from './engine.ts';
+import { _advanceClock, DEMO_CONFIG, now, REAL_CONFIG, reportEverySeconds } from './config.ts';
+import { Engine, isTooFar, type Evidence } from './engine.ts';
 import { Store } from './store.ts';
 import { deriveToken, TokenResolver } from './tokens.ts';
 
@@ -45,7 +45,8 @@ test('attendance state machine: detected → present → away → left → retur
     startedBy: 'prof_ada',
     demo: true,
     durationMinutes: 30,
-    config: { presentConfirmationSeconds: 4, minObservations: 2, awayGraceSeconds: 6, leftThresholdSeconds: 12, lateThresholdSeconds: 60 },
+    // distance gate off: this test covers the state machine and zones, which use far readings on purpose
+    config: { presentConfirmationSeconds: 4, minObservations: 2, awayGraceSeconds: 6, leftThresholdSeconds: 12, lateThresholdSeconds: 60, minRssi: null },
   });
   const ev = (rssi: number, scannerId = 'ITC317-A'): Evidence => ({
     scannerId,
@@ -127,7 +128,8 @@ test('iOS region monitoring: enter keeps a silent (locked) phone present, exit m
     courseId: 'SWE4203',
     startedBy: 'prof_ada',
     demo: true,
-    config: { presentConfirmationSeconds: 4, minObservations: 2, awayGraceSeconds: 6, leftThresholdSeconds: 12, regionStaleSeconds: 120 },
+    // distance gate off: region events carry no signal strength, and this test covers their stickiness
+    config: { presentConfirmationSeconds: 4, minObservations: 2, awayGraceSeconds: 6, leftThresholdSeconds: 12, regionStaleSeconds: 120, minRssi: null },
   });
   const base = { scannerId: 'ITC317-A', roomId: 'ITC317', userId: 'usr_param', rssi: -90, source: 'IOS_BEACON' as const };
   const s = rt.students.get('usr_param')!;
@@ -163,4 +165,76 @@ test('iOS region monitoring: enter keeps a silent (locked) phone present, exit m
   engine.tick();
   assert.equal(s.state, 'present', 'silence after a live reading does not mean away for an iPhone');
   await engine.endSession(rt.id, 'prof_ada');
+});
+
+test('proximity gate: only phones measured close to a scanner count', async () => {
+  const engine = new Engine(store, (e) => assert.fail(String(e)));
+  const rt = await engine.startSession({
+    courseId: 'SWE4203',
+    startedBy: 'prof_ada',
+    demo: true,
+    config: { presentConfirmationSeconds: 4, minObservations: 2, awayGraceSeconds: 6, leftThresholdSeconds: 12, regionStaleSeconds: 120, minRssi: -60, stayRssi: -75 },
+  });
+  const board = { scannerId: 'ITC317-A', roomId: 'ITC317', userId: 'usr_maya', source: 'SIMULATOR' as const };
+  const phone = { ...board, source: 'IOS_BEACON' as const };
+  const s = rt.students.get('usr_maya')!;
+
+  // heard from across the room: ignored by both paths
+  assert.deepEqual(engine.ingest({ ...board, rssi: -75, at: now() }), { ok: false, reason: 'too_far' });
+  assert.deepEqual(engine.ingest({ ...phone, rssi: -90, at: now(), kind: 'region_enter' }), { ok: false, reason: 'too_far' });
+  _advanceClock(5);
+  engine.tick();
+  assert.equal(s.state, 'unknown', 'far readings and region events alone never mark a student present');
+  assert.equal(s.regionInside, false);
+  assert.equal(isTooFar(s, now()), true, 'heard, but too far: the app can say "move closer"');
+  _advanceClock(20);
+  assert.equal(isTooFar(s, now()), false, 'an old rejection no longer counts');
+  engine.ingest({ ...phone, rssi: -70, at: now() });
+
+  // right next to the board: counts as usual
+  engine.ingest({ ...phone, rssi: -55, at: now() });
+  engine.ingest({ ...phone, rssi: -58, at: now() });
+  assert.equal(s.state, 'detected');
+  assert.equal(s.regionInside, true);
+  assert.equal(isTooFar(s, now()), false, 'a close reading clears the hint');
+  _advanceClock(5);
+  engine.tick();
+  assert.equal(s.state, 'present');
+
+  // normal wobble once present: readings down to the looser stay threshold keep the student counted
+  for (const rssi of [-66, -72, -64, -70]) {
+    assert.equal(engine.ingest({ ...phone, rssi, at: now() }).ok, true, `${rssi} dBm keeps a present student`);
+    _advanceClock(3);
+    engine.tick();
+  }
+  assert.equal(s.state, 'present', 'wobbling between -64 and -72 does not flip the student away');
+
+  // the phone is still heard, but beyond the stay threshold: no longer sticky, so the away timer runs
+  assert.equal(engine.ingest({ ...phone, rssi: -80, at: now() }).ok, false);
+  assert.equal(s.regionInside, false);
+  _advanceClock(7);
+  engine.tick();
+  assert.equal(s.state, 'away', 'walking away from the board while still in beacon range ends presence');
+
+  // coming back needs the strict threshold again
+  assert.equal(engine.ingest({ ...phone, rssi: -70, at: now() }).ok, false, 'a -70 reading does not bring an away student back');
+  assert.equal(s.state, 'away');
+  engine.ingest({ ...phone, rssi: -52, at: now() });
+  assert.equal(s.state, 'present');
+
+  // a region exit is always accepted, whatever the gate
+  engine.ingest({ ...phone, rssi: -100, at: now(), kind: 'region_exit' });
+  assert.equal(s.state, 'away');
+
+  // the professor can turn the gate off mid-class
+  await engine.updateConfig(rt.id, { minRssi: null });
+  assert.equal(engine.ingest({ ...board, rssi: -85, at: now() }).ok, true);
+  await engine.endSession(rt.id, 'prof_ada');
+});
+
+test('report pacing: present phones report three times per away grace, 3 s to 60 s', () => {
+  assert.equal(reportEverySeconds(DEMO_CONFIG), 4);
+  assert.equal(reportEverySeconds(REAL_CONFIG), 60);
+  assert.equal(reportEverySeconds({ ...DEMO_CONFIG, awayGraceSeconds: 5 }), 3);
+  assert.equal(reportEverySeconds({ ...REAL_CONFIG, awayGraceSeconds: 900 }), 60);
 });

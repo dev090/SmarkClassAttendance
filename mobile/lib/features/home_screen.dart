@@ -6,6 +6,9 @@ import 'package:flutter/material.dart';
 import '../core/api.dart';
 import '../core/beacon_presence.dart';
 import '../core/ble_broadcaster.dart';
+import '../core/class_notifier.dart';
+import '../core/native_location.dart';
+import '../core/power_plan.dart';
 import '../core/requirements.dart';
 import '../core/session_store.dart';
 import 'requirements_gate.dart';
@@ -25,7 +28,6 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
-  Timer? _poll;
   ClassStatus? _status;
   String? _statusError;
   bool _permission = false;
@@ -36,18 +38,45 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   late final Requirements _req =
       Requirements(android: Platform.isAndroid ? widget.ble : null);
   bool _detectionStarted = false;
+  /// last attendance status seen for the current class, to notify only on changes
+  String? _lastClassKey;
+  String? _lastAttendance;
+  /// battery: see power_plan.dart
+  bool _foreground = true;
+  PowerPlan? _plan;
+  bool _lastInside = false;
+  bool _lastRegionKnown = false;
+  final DateTime _launchedAt = DateTime.now();
+  /// status polling: a steady tick decides when a check is due (see _tick)
+  Timer? _ticker;
+  DateTime? _pollStartedAt;
+  DateTime? _pollEndedAt;
+  bool _polling = false;
+  String _pollStage = 'idle';
+  int _polls = 0;
+  static const Duration _settle = Duration(seconds: 30);
+  Timer? _settleTimer;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // a launch into the background (iOS waking us for a classroom region) starts in the background
+    _foreground = WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
     widget.ble.addListener(_onBle);
     _init();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      if (_foreground) {
+        _foreground = false;
+        _applyPower();
+      }
+    } else if (state == AppLifecycleState.resumed) {
+      _foreground = true;
+      _applyPower();
       // back from Settings? re-check the requirements, then resume listening
       unawaited(_req.refresh());
       _beacon?.onAppResumed();
@@ -58,14 +87,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _init() async {
     // Ask the backend about the class first and keep polling no matter what Bluetooth does:
     // the status card must never wait on a permission dialog or a slow plugin call.
+    unawaited(ClassNotifier.requestPermission());
+    // signed in: keep the app running in the background (it was switched off while signed out)
+    unawaited(NativeLocation.setKeepAlive(true));
     unawaited(_refreshStatus());
-    _poll = Timer.periodic(const Duration(seconds: 5), (_) => _refreshStatus());
+    _ticker = Timer.periodic(const Duration(seconds: 5), (_) => _tick());
+    // after the first seconds, decide on what we know even if the server or iOS has not answered
+    _settleTimer = Timer(_settle, _applyPower);
     if (Platform.isIOS) {
       // iPhones cannot advertise to the ESP32s; they listen for the classroom beacon instead.
       _beacon = BeaconPresence(
           baseUrl: widget.store.serverUrl,
           token: widget.store.token ?? '',
           roomMajors: widget.store.roomMajors);
+      _beacon!.note = _pollNote;
       _beacon!.addListener(_onBle);
       _permission = true;
       _supported = true;
@@ -101,28 +136,111 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     await widget.ble.start(secret, clockOffsetMs: widget.store.clockOffsetMs);
   }
 
+  /// Every 5 s: start a status check when one is due, or when the last one has been stuck for 20 s.
+  void _tick() {
+    final now = DateTime.now();
+    final every = _plan?.statusEvery ?? const Duration(seconds: 5);
+    final last = _pollStartedAt;
+    final due = last == null || now.difference(last) >= every - const Duration(milliseconds: 500);
+    final stuck = _polling && last != null && now.difference(last) > const Duration(seconds: 20);
+    if (due && (!_polling || stuck)) unawaited(_refreshStatus());
+  }
+
+  String _pollNote() {
+    String ago(DateTime? t) => t == null ? '-' : '${DateTime.now().difference(t).inSeconds}s';
+    return 'polls $_polls, last started ${ago(_pollStartedAt)} ago, ended ${ago(_pollEndedAt)} ago, '
+        'stage $_pollStage, ticker ${_ticker?.isActive == true ? 'on' : 'off'}, ${_plan ?? 'no plan'}';
+  }
+
   Future<void> _refreshStatus() async {
+    _polling = true;
+    _polls++;
+    _pollStartedAt = DateTime.now();
     try {
-      final s = await _api.status(beacon: _beacon?.describe());
-      if (mounted) {
-        setState(() {
-          _status = s;
-          _statusError = null;
-        });
+      _pollStage = 'appState';
+      // the status line goes to the backend log, so the team can see from the laptop whether the phone
+      // is scanning and whether iOS is keeping the app awake in the background
+      // iOS is the authority on whether we're on screen (Flutter's lifecycle events can be missed)
+      final app = await NativeLocation.appState();
+      if (app == 'foreground' || app == 'background') _foreground = app == 'foreground';
+      _pollStage = 'keepAlive';
+      final keepAlive = await NativeLocation.keepAliveStatus();
+      final line = [_beacon?.describe(), keepAlive, _plan?.toString()].whereType<String>().join(' · ');
+      _pollStage = 'request';
+      final s = await _api.status(beacon: line.isEmpty ? null : line);
+      _pollStage = 'apply';
+      _notifyOnChange(s);
+      _status = s;
+      _statusError = null;
+      final b = _beacon;
+      if (b != null) {
+        b.attendance = s.state;
+        b.heartbeat = Duration(seconds: s.reportEverySec ?? 3);
+        b.minRssi = s.minRssi;
+        b.reportToServer = s.hasClass;
       }
+      if (mounted) setState(() {});
     } catch (e) {
+      _pollStage = 'error ${e.runtimeType}';
       if (mounted) setState(() => _statusError = e.toString());
+    } finally {
+      _polling = false;
+      _pollEndedAt = DateTime.now();
+      if (!_pollStage.startsWith('error')) _pollStage = 'done';
+      if (mounted) _applyPower();
     }
   }
 
+  /// Battery: decides from the class status, the room iOS says we're in and whether the app is on screen
+  /// how much of the background machinery runs. Called after every status check and on every change.
+  void _applyPower() {
+    if (!mounted) return;
+    final s = _status;
+    final b = _beacon;
+    final settling = DateTime.now().difference(_launchedAt) < _settle && (s == null || !(b?.regionKnown ?? false));
+    final plan = powerPlan(
+      foreground: _foreground,
+      hasClass: s?.hasClass,
+      state: s?.state,
+      insideRoom: b?.inside ?? false,
+      settling: settling,
+      reportEverySec: s?.reportEverySec,
+    );
+    if (b != null) unawaited(b.setRanging(plan.ranging));
+    if (plan != _plan) debugPrint('[power] $plan');
+    _plan = plan;
+  }
+
+  /// Polling keeps running in the background (the location keep-alive holds the app awake), so this fires
+  /// even with the phone locked.
+  void _notifyOnChange(ClassStatus s) {
+    final key = s.hasClass ? '${s.courseCode}@${s.startedAt}' : null;
+    final now = s.effectiveState ?? s.state;
+    // a different class (or none) starts fresh: its first status never notifies
+    final before = key == _lastClassKey ? _lastAttendance : null;
+    _lastClassKey = key;
+    _lastAttendance = key == null ? null : now;
+    if (key == null) return;
+    final notice = absenceNotice(before, now, s.courseCode!);
+    if (notice != null) unawaited(ClassNotifier.show(notice));
+  }
+
   void _onBle() {
+    final b = _beacon;
+    if (b != null && (b.inside != _lastInside || b.regionKnown != _lastRegionKnown)) {
+      // walked into or out of a classroom region: wake up or go back to sleep
+      _lastInside = b.inside;
+      _lastRegionKnown = b.regionKnown;
+      _applyPower();
+    }
     if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _poll?.cancel();
+    _ticker?.cancel();
+    _settleTimer?.cancel();
     widget.ble.removeListener(_onBle);
     _beacon?.removeListener(_onBle);
     _beacon?.dispose();
@@ -216,15 +334,32 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                       style: theme.textTheme.labelLarge),
                                   const SizedBox(height: 6),
                                   Row(children: [
-                                    Icon(_stateIcon(s.state),
+                                    Icon(
+                                        s.tooFar && s.state != 'present'
+                                            ? Icons.social_distance
+                                            : _stateIcon(s.state),
                                         color: s.state == 'present'
                                             ? ok
                                             : theme.colorScheme.secondary,
                                         size: 28),
                                     const SizedBox(width: 8),
-                                    Text(_stateText(s.state),
-                                        style: theme.textTheme.titleLarge),
+                                    Flexible(
+                                      child: Text(
+                                          s.tooFar && s.state != 'present'
+                                              ? 'Move closer to the scanner'
+                                              : _stateText(s.state),
+                                          style: theme.textTheme.titleLarge),
+                                    ),
                                   ]),
+                                  if (s.tooFar)
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 4),
+                                      child: Text(
+                                          s.state == 'present'
+                                              ? "Your phone is getting too far from the scanner. Stay close or you'll be marked away."
+                                              : 'Your phone hears the classroom scanner but is too far away to be counted.',
+                                          style: theme.textTheme.bodySmall),
+                                    ),
                                   const SizedBox(height: 10),
                                   Text('Class started ${_fmtTime(s.startedAt)}'
                                       '${s.arrivalAt != null ? ' · you arrived ${_fmtTime(s.arrivalAt)}${s.late ? ' (late)' : ''}' : ''}'),

@@ -67,6 +67,13 @@ export function LiveView({ sessionId, onEnded }: Props) {
             <div className="muted small">
               Room {session.roomId} · started {fmtClock(session.startedAt)} · running {fmtDuration(now - session.startedAt)} · scheduled end {fmtClock(session.scheduledEnd)}
               {' · '}present after {session.config.presentConfirmationSeconds}s, away after {session.config.awayGraceSeconds}s, left after {session.config.leftThresholdSeconds}s
+              {' · '}
+              {session.config.minRssi != null
+                ? `counts phones close to a scanner (≥ ${session.config.minRssi} dBm to check in` +
+                  (session.config.stayRssi != null && session.config.stayRssi < session.config.minRssi
+                    ? `, ≥ ${session.config.stayRssi} dBm to stay)`
+                    : ')')
+                : 'counts phones at any distance'}
             </div>
           </div>
           <button className="btn danger" onClick={() => void endClass()} disabled={ending}>
